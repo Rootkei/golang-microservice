@@ -1,0 +1,23 @@
+# Development environment
+environment = "dev"
+container_image = "<YOUR_ECR_REPOSITORY_URL>:latest"
+db_password = "your-secure-password-here"
+
+# Networking
+vpc_cidr = "10.0.0.0/16"
+availability_zones = ["ap-southeast-1a", "ap-southeast-1b"]
+
+# ECS Configuration
+desired_count = 2
+cpu = "256"
+memory = "512"
+
+# RDS Configuration
+db_instance_class = "db.t3.micro"
+db_name = "userdb"
+db_username = "dbadmin"
+
+# EKS Configuration (set to true to enable)
+enable_eks = false
+eks_cluster_version = "1.28"
+eks_desired_size = 2

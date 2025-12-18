@@ -1,0 +1,131 @@
+name: CD - Deploy to EKS
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        type: choice
+        options:
+          - dev
+          - staging
+          - production
+      deployment_strategy:
+        description: 'Deployment strategy'
+        required: true
+        type: choice
+        options:
+          - rolling
+          - blue-green
+          - canary
+
+env:
+  AWS_REGION: ap-southeast-1
+  ECR_REPOSITORY: user-service
+  EKS_CLUSTER: user-service-prod-cluster
+
+jobs:
+  deploy:
+    name: Deploy to EKS
+    runs-on: ubuntu-latest
+    environment: ${{ github.event.inputs.environment }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build, tag, and push image to Amazon ECR
+        id: build-image
+        env:
+          ECR_REGISTRY: ${{ steps.login-ecr.outputs.registry }}
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build -t $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG .
+          docker tag $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG
+          docker push $ECR_REGISTRY/$ECR_REPOSITORY:latest
+          echo "image=$ECR_REGISTRY/$ECR_REPOSITORY:$IMAGE_TAG" >> $GITHUB_OUTPUT
+
+      - name: Update kubeconfig
+        run: |
+          aws eks update-kubeconfig \
+            --region ${{ env.AWS_REGION }} \
+            --name ${{ env.EKS_CLUSTER }}
+
+      - name: Install Helm
+        uses: azure/setup-helm@v3
+        with:
+          version: 'latest'
+
+      - name: Deploy with Helm (Rolling Update)
+        if: github.event.inputs.deployment_strategy == 'rolling'
+        run: |
+          helm upgrade --install user-service ./helm/user-service \
+            --namespace user-service \
+            --create-namespace \
+            --set image.repository=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ github.sha }} \
+            --set secrets.dbHost=${{ secrets.DB_HOST }} \
+            --set secrets.dbPassword=${{ secrets.DB_PASSWORD }} \
+            --wait \
+            --timeout 5m
+
+      - name: Deploy with Blue/Green strategy
+        if: github.event.inputs.deployment_strategy == 'blue-green'
+        run: |
+          # Deploy green version
+          helm upgrade --install user-service-green ./helm/user-service \
+            --namespace user-service \
+            --create-namespace \
+            --set image.repository=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ github.sha }} \
+            --set secrets.dbHost=${{ secrets.DB_HOST }} \
+            --set secrets.dbPassword=${{ secrets.DB_PASSWORD }} \
+            --set service.selector.version=green \
+            --wait
+          
+          # Wait for health checks
+          sleep 30
+          
+          # Switch traffic to green
+          kubectl patch service user-service -n user-service \
+            -p '{"spec":{"selector":{"version":"green"}}}'
+          
+          # Delete blue version after successful switch
+          sleep 60
+          helm uninstall user-service-blue -n user-service || true
+
+      - name: Deploy with Canary strategy
+        if: github.event.inputs.deployment_strategy == 'canary'
+        run: |
+          # Deploy canary with 10% traffic
+          helm upgrade --install user-service-canary ./helm/user-service \
+            --namespace user-service \
+            --create-namespace \
+            --set image.repository=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }} \
+            --set image.tag=${{ github.sha }} \
+            --set replicaCount=1 \
+            --set secrets.dbHost=${{ secrets.DB_HOST }} \
+            --set secrets.dbPassword=${{ secrets.DB_PASSWORD }} \
+            --wait
+          
+          echo "Canary deployed. Monitor metrics before full rollout."
+          echo "Run this workflow again with 'rolling' strategy to complete deployment."
+
+      - name: Verify deployment
+        run: |
+          kubectl get pods -n user-service
+          kubectl get services -n user-service
+          kubectl rollout status deployment/user-service -n user-service

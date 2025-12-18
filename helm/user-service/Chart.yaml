@@ -1,0 +1,13 @@
+apiVersion: v2
+name: user-service
+description: A Helm chart for User Management Microservice
+type: application
+version: 1.0.0
+appVersion: "1.0.0"
+keywords:
+  - golang
+  - microservice
+  - user-management
+maintainers:
+  - name: Your Name
+    email: your.email@example.com
